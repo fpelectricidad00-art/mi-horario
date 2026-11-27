@@ -1092,15 +1092,16 @@ function horasMes(anio, mes){   // mes 0–11
   return m/60;
 }
 const aNum = s => Number(String(s).replace(/\s/g,'').replace(/[.](?=\d{3}(?:[.,]|$))/g,'').replace(',','.'));
-const RE_IMP = /\d{1,3}(?:[.\s]\d{3})*[,.]\d{2}(?!\d)/g;
+// Importes («1.234,56», «45,83»); no cuenta fechas como «26.11.2026» ni trozos de otros números
+const importesEn = s => [...String(s).matchAll(/(^|[^\d.,\/])(\d{1,3}(?:[.\s]\d{3})*[,.]\d{2})(?![.,]?\d)/g)].map(m => m[2]);
 const normTxt = t => t.toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[ \t]+/g,' ');
 
 function importeTras(T, etiquetas){
   for(const e of etiquetas){
     let i = T.indexOf(e);
     while(i >= 0){
-      const m = T.slice(i + e.length, i + e.length + 160).match(RE_IMP);
-      if(m) return aNum(m[0]);
+      const m = importesEn(T.slice(i + e.length, i + e.length + 160));
+      if(m.length) return aNum(m[0]);
       i = T.indexOf(e, i + 1);
     }
   }
@@ -1113,13 +1114,14 @@ function parsearNomina(texto){
   let bruto = importeTras(T, ['TOTAL DEVENGADO','TOTAL DEVENGOS','DEVENGADO TOTAL','TOTAL BRUTO']);
   let ded   = importeTras(T, ['TOTAL A DEDUCIR','TOTAL DEDUCCIONES','TOTAL DEDUCIDO']);
   let neto  = importeTras(T, ['LIQUIDO TOTAL A PERCIBIR','LIQUIDO A PERCIBIR','TOTAL A PERCIBIR','LIQUIDO TOTAL','LIQUIDO']);
+  const directos = [bruto, ded, neto].filter(v => v != null).length;
   if(neto == null && bruto != null && ded != null) neto = bruto - ded;
   if(ded == null && bruto != null && neto != null) ded = bruto - neto;
   if(bruto == null && neto != null && ded != null) bruto = neto + ded;
 
   let extra = 0;
   // Pagas extra sueltas (la «prorrata» es parte del sueldo de cada mes, no se resta)
-  T.split('\n').forEach(l => { if(/EXTRA/.test(l) && !/PRORR/.test(l)){ const m = l.match(RE_IMP); if(m) extra += aNum(m[m.length-1]); } });
+  T.split('\n').forEach(l => { if(/EXTRA/.test(l) && !/PRORR/.test(l)){ const m = importesEn(l); if(m.length) extra += aNum(m[m.length-1]); } });
   if(bruto != null && extra >= bruto) extra = 0;
 
   // Mes: fechas del periodo (01/11/2026 o 01/11/26), nombre del mes, mes abreviado («NOV 26») o «11/2026»
@@ -1152,16 +1154,16 @@ function parsearNomina(texto){
       if(i!==j && j!==k && i!==k && ns[i] <= 300 && ns[j] > 3 && ns[j] < 40 && Math.abs(ns[i]*ns[j] - ns[k]) < 0.06){ horas = ns[i]; return true; }
     return false;
   });
-  return {mes, bruto, ded, neto, horas, extra: Math.round(extra*100)/100};
+  return {mes, bruto, ded, neto, horas, directos, extra: Math.round(extra*100)/100};
 }
 
 /* Lectura por posición: cada trozo de texto con su caja {t, x0, x1, y0, y1} (y crece hacia abajo) */
 function importesDe(piezas){
   const out = [];
   piezas.forEach(p => {
-    const m = p.t.match(RE_IMP);
-    if(m) m.forEach(s => out.push({...p, v: aNum(s)}));
-    else if(!/%/.test(p.t)){   // la foto perdió la coma: «8147» puede ser 81,47
+    const m = importesEn(p.t);
+    if(m.length) m.forEach(s => out.push({...p, v: aNum(s)}));
+    else if(!/%/.test(p.t) && !/\d[.\/-]\d+[.\/-]\d/.test(p.t)){   // las fechas no son importes   // la foto perdió la coma: «8147» puede ser 81,47
       const t = p.t.replace(/[^\d]/g, '');
       if(/^\d{3,6}$/.test(p.t.replace(/[^\w]/g,'')) && !/^(19|20)\d\d$/.test(t)) out.push({...p, v: +t/100, dudoso: true});
     }
@@ -1193,7 +1195,7 @@ function importesPorPosicion(piezas){
   if(imps.length < 2) return {};
   const cB = candidatos(piezas, imps, ['DEVENGADO','DEVENGOS','DEVENGO','BRUTO'], ['TOTAL']);
   const cD = candidatos(piezas, imps, ['DEDUCIR','DEDUCCIONES','DEDUCIDO','DESCUENTOS'], ['TOTAL']);
-  const cN = candidatos(piezas, imps, ['LIQUIDO','PERCIBIR','NETO'], ['LIQUIDO','PERCIBIR']);
+  const cN = candidatos(piezas, imps, ['LIQUIDO','PERCIBIR','PERCIBIDO','NETO'], ['LIQUIDO','PERCIBIR','PERCIBIDO']);
   const cuadra = (b,d,n) => b > 0 && n > 0 && d >= 0 && d < b && Math.abs(b - d - n) <= 0.05;
   let mejor = null;
   cB.forEach((b,i) => cD.forEach((d,j) => cN.forEach((n,k) => {
@@ -1270,8 +1272,12 @@ async function textoDeImagen(fuente){
 function analizarNomina({texto, piezas}){
   const r = parsearNomina(texto);
   const p = importesPorPosicion(piezas || []);
-  const cuadraTexto = r.bruto != null && r.ded != null && r.neto != null && Math.abs(r.bruto - r.ded - r.neto) <= 0.05;
-  if(!cuadraTexto && p.bruto != null){ r.bruto = p.bruto; r.ded = p.ded ?? r.ded; r.neto = p.neto ?? r.neto; }
+  // El texto solo vale si encontró los tres importes con unas deducciones reales (no calculadas a 0)
+  const cuadraTexto = r.directos === 3 && r.ded > 0 && Math.abs(r.bruto - r.ded - r.neto) <= 0.05;
+  const cuadraPos = p.s != null && p.ded > 0;   // trío por posición que cuadra: bruto − deducciones = líquido
+  if(cuadraPos && !(cuadraTexto && Math.abs(r.bruto - p.bruto) < 0.01 && Math.abs(r.neto - p.neto) < 0.01)){
+    r.bruto = p.bruto; r.ded = p.ded; r.neto = p.neto;
+  } else if(!cuadraTexto && p.bruto != null){ r.bruto = p.bruto; r.ded = p.ded ?? null; r.neto = p.neto ?? null; }
   if(r.neto == null && r.bruto != null && r.ded != null) r.neto = Math.round((r.bruto - r.ded)*100)/100;
   if(r.ded == null && r.bruto != null && r.neto != null) r.ded = Math.round((r.bruto - r.neto)*100)/100;
   if(r.bruto != null && r.extra >= r.bruto) r.extra = 0;
