@@ -1,6 +1,6 @@
 // Guarda la app en el móvil para que funcione sin internet.
 // Al publicar cambios, sube el número de VERSION para que el móvil descargue la nueva.
-const VERSION = 'mi-horario-v1';
+const VERSION = 'mi-horario-v2';
 const ARCHIVOS = [
   './', 'index.html', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png',
   'lib/tesseract.min.js', 'lib/worker.min.js',

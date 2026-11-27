@@ -1118,19 +1118,24 @@ function parsearNomina(texto){
   if(bruto == null && neto != null && ded != null) bruto = neto + ded;
 
   let extra = 0;
-  T.split('\n').forEach(l => { if(/EXTRA/.test(l)){ const m = l.match(RE_IMP); if(m) extra += aNum(m[m.length-1]); } });
+  // Pagas extra sueltas (la «prorrata» es parte del sueldo de cada mes, no se resta)
+  T.split('\n').forEach(l => { if(/EXTRA/.test(l) && !/PRORR/.test(l)){ const m = l.match(RE_IMP); if(m) extra += aNum(m[m.length-1]); } });
   if(bruto != null && extra >= bruto) extra = 0;
 
-  // Mes: fechas del periodo (dd/mm/aaaa) o nombre del mes
+  // Mes: fechas del periodo (01/11/2026 o 01/11/26), nombre del mes, mes abreviado («NOV 26») o «11/2026»
   let mes = null;
+  const anio4 = a => +a < 100 ? 2000 + +a : +a;
   const iP = T.indexOf('PERIODO');
   const zona = iP >= 0 ? T.slice(iP, iP + 200) : T;
-  const fechas = [...zona.matchAll(/(\d{1,2})[\/.-](\d{1,2})[\/.-](20\d\d)/g)];
-  if(fechas.length){ const f = fechas[fechas.length-1]; mes = `${f[3]}-${pad(+f[2])}`; }
-  else {
-    const m = T.match(new RegExp('(' + MESES.join('|').toUpperCase() + ')\\D{0,6}(20\\d\\d)'));
-    if(m) mes = `${m[2]}-${pad(MESES.indexOf(m[1].toLowerCase())+1)}`;
+  const fechas = [...zona.matchAll(/(\d{1,2})[\/.-](\d{1,2})[\/.-](20\d\d|\d\d)(?!\d)/g)].filter(f => +f[1] <= 31 && +f[2] >= 1 && +f[2] <= 12);
+  const ABR = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
+  let m;
+  if(fechas.length){ const f = fechas[fechas.length-1]; mes = `${anio4(f[3])}-${pad(+f[2])}`; }
+  else if((m = T.match(new RegExp('(' + MESES.join('|').toUpperCase() + ')\\D{0,6}(20\\d\\d)')))) mes = `${m[2]}-${pad(MESES.indexOf(m[1].toLowerCase())+1)}`;
+  else if((m = T.match(/\b(ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEPT?|SET|OCT|NOV|DIC)\.?\s*[\/.-]?\s*(20\d\d|\d\d)(?!\d)/))) {
+    const k = m[1] === 'SET' || m[1].startsWith('SEP') ? 8 : ABR.indexOf(m[1]); mes = `${anio4(m[2])}-${pad(k+1)}`;
   }
+  else if((m = T.match(/\b(\d{1,2})[\/-](20\d\d)\b/)) && +m[1] >= 1 && +m[1] <= 12) mes = `${m[2]}-${pad(+m[1])}`;
   if(!mes){ const d = new Date(); d.setMonth(d.getMonth()-1); mes = `${d.getFullYear()}-${pad(d.getMonth()+1)}`; }
   // Horas, si la nómina las indica (p. ej. «SALARIO BASE 102,00 H»)
   let horas = null;
@@ -1139,7 +1144,82 @@ function parsearNomina(texto){
     if(h && /SALARIO|BASE|HORAS|ORDINARIA/.test(l)){ horas = aNum(h[1].replace(/[,.](\d)$/, ',$10')); return true; }
     return false;
   });
+  // Si no, de la línea del salario base: cantidad × precio = importe (p. ej. 50,00 × 9,4500 = 472,50)
+  if(horas == null) T.split('\n').some(l => {
+    if(!/SALARIO|BASE|HORAS/.test(l)) return false;
+    const ns = (l.match(/\d+(?:[.,]\d+)*/g) || []).map(s => aNum(s.replace(/,(\d)$/, ',$10'))).filter(v => !isNaN(v));
+    for(let i=0;i<ns.length;i++) for(let j=0;j<ns.length;j++) for(let k=0;k<ns.length;k++)
+      if(i!==j && j!==k && i!==k && ns[i] <= 300 && ns[j] > 3 && ns[j] < 40 && Math.abs(ns[i]*ns[j] - ns[k]) < 0.06){ horas = ns[i]; return true; }
+    return false;
+  });
   return {mes, bruto, ded, neto, horas, extra: Math.round(extra*100)/100};
+}
+
+/* Lectura por posición: cada trozo de texto con su caja {t, x0, x1, y0, y1} (y crece hacia abajo) */
+function importesDe(piezas){
+  const out = [];
+  piezas.forEach(p => {
+    const m = p.t.match(RE_IMP);
+    if(m) m.forEach(s => out.push({...p, v: aNum(s)}));
+    else if(!/%/.test(p.t)){   // la foto perdió la coma: «8147» puede ser 81,47
+      const t = p.t.replace(/[^\d]/g, '');
+      if(/^\d{3,6}$/.test(p.t.replace(/[^\w]/g,'')) && !/^(19|20)\d\d$/.test(t)) out.push({...p, v: +t/100, dudoso: true});
+    }
+  });
+  return out;
+}
+// Importes más cercanos a una etiqueta: a su derecha en la misma línea o justo debajo (tablas de totales)
+function candidatos(piezas, imps, claves, refuerzo){
+  const etiq = piezas.filter(p => claves.some(k => normTxt(p.t).includes(k)));
+  const res = [];
+  etiq.forEach(L => {
+    const h = Math.max(4, L.y1 - L.y0), cy = (L.y0 + L.y1)/2, cx = (L.x0 + L.x1)/2;
+    const linea = piezas.filter(p => Math.abs((p.y0 + p.y1)/2 - cy) < 0.7*h).map(p => normTxt(p.t)).join(' ');
+    const bonus = refuerzo.some(k => linea.includes(k)) ? 0 : 3;   // «TOTAL …» pesa más que una cabecera suelta
+    imps.forEach(a => {
+      const acy = (a.y0 + a.y1)/2, acx = (a.x0 + a.x1)/2;
+      let d = null;
+      if(Math.abs(acy - cy) < 0.7*h && a.x0 >= L.x0) d = (a.x0 - L.x1)/h/4;
+      else if(acy > cy && acy - cy < 6*h && Math.abs(acx - cx) < Math.max(L.x1 - L.x0, a.x1 - a.x0, 3*h)) d = 1 + (acy - cy)/h;
+      if(d != null) res.push({v: a.v, d: d + bonus});
+    });
+  });
+  const vistos = new Set();
+  return res.sort((a,b) => a.d - b.d).filter(c => !vistos.has(c.v) && vistos.add(c.v)).slice(0, 4);
+}
+// Elige bruto, deducciones y líquido de forma que cuadre la cuenta: bruto − deducciones = líquido
+function importesPorPosicion(piezas){
+  const imps = importesDe(piezas);
+  if(imps.length < 2) return {};
+  const cB = candidatos(piezas, imps, ['DEVENGADO','DEVENGOS','DEVENGO','BRUTO'], ['TOTAL']);
+  const cD = candidatos(piezas, imps, ['DEDUCIR','DEDUCCIONES','DEDUCIDO','DESCUENTOS'], ['TOTAL']);
+  const cN = candidatos(piezas, imps, ['LIQUIDO','PERCIBIR','NETO'], ['LIQUIDO','PERCIBIR']);
+  const cuadra = (b,d,n) => b > 0 && n > 0 && d >= 0 && d < b && Math.abs(b - d - n) <= 0.05;
+  let mejor = null;
+  cB.forEach((b,i) => cD.forEach((d,j) => cN.forEach((n,k) => {
+    if(cuadra(b.v, d.v, n.v) && (!mejor || i+j+k < mejor.s)) mejor = {bruto:b.v, ded:d.v, neto:n.v, s:i+j+k};
+  })));
+  if(mejor) return mejor;
+  // Ninguna combinación de etiquetas cuadra: busca entre todos los importes un trío que cuadre,
+  // dando preferencia al orden habitual (deducciones después del devengado, líquido al final)
+  const lista = imps.filter(a => a.v > 0);
+  const porValor = new Map();
+  lista.forEach(a => { const k = Math.round(a.v*100); if(!porValor.has(k)) porValor.set(k, []); porValor.get(k).push(a); });
+  const en = (c, v) => c.some(x => Math.abs(x.v - v) < 0.01) ? 1 : 0;
+  const cy = a => (a.y0 + a.y1)/2;
+  lista.forEach(b => lista.forEach(d => {
+    if(d === b || !(d.v < b.v && d.v < b.v*0.6)) return;
+    (porValor.get(Math.round((b.v - d.v)*100)) || []).forEach(n => {
+      if(n === b || n === d) return;
+      let s = 2*(en(cB,b.v) + en(cD,d.v) + en(cN,n.v));
+      if(cy(n) > cy(b) + 1 && cy(n) >= cy(d) - 1) s += 1;
+      if(cy(d) > cy(b) + 1) s += 1;
+      s -= (b.dudoso?1:0) + (d.dudoso?1:0) + (n.dudoso?1:0);
+      if(s >= 2 && (!mejor || s > mejor.s || (s === mejor.s && b.v > mejor.bruto))) mejor = {bruto:b.v, ded:d.v, neto:n.v, s};
+    });
+  }));
+  if(mejor) return mejor;
+  return {bruto: cB[0]?.v, ded: cD[0]?.v, neto: cN[0]?.v};
 }
 
 async function textoDePDF(file){
@@ -1147,18 +1227,22 @@ async function textoDePDF(file){
   await cargarScript(PDFJS + 'pdf.worker.min.js', 'pdfjsWorker');   // se ejecuta en la propia página
   pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
   const pdf = await pdfjsLib.getDocument({data: await file.arrayBuffer()}).promise;
-  let out = '';
+  let out = '', piezas = [], desp = 0;
   for(let p=1; p<=pdf.numPages; p++){
-    const tc = await (await pdf.getPage(p)).getTextContent();
+    const page = await pdf.getPage(p), alto = page.getViewport({scale:1}).height;
+    const tc = await page.getTextContent();
     let y = null;
     tc.items.forEach(it => {
-      const yy = Math.round(it.transform[5]);
+      if(!it.str.trim()) return;
+      const yy = Math.round(it.transform[5]), h = Math.abs(it.height || it.transform[3]) || 10;
       if(y !== null) out += Math.abs(yy - y) > 3 ? '\n' : ' ';
       out += it.str; y = yy;
+      const x0 = it.transform[4], top = desp + alto - it.transform[5] - h;
+      piezas.push({t: it.str, x0, x1: x0 + (it.width || it.str.length*h*0.5), y0: top, y1: top + h});
     });
-    out += '\n';
+    out += '\n'; desp += alto + 50;
   }
-  if(out.replace(/\s/g,'').length > 40) return out;
+  if(out.replace(/\s/g,'').length > 40) return {texto: out, piezas};
   // PDF escaneado (sin texto): se lee como imagen
   const page = await pdf.getPage(1), vp = page.getViewport({scale: 2.5});
   const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height;
@@ -1166,21 +1250,43 @@ async function textoDePDF(file){
   return textoDeImagen(c);
 }
 async function textoDeImagen(fuente){
+  // Las fotos pequeñas se amplían: el lector acierta más con letra grande
+  const ancho = fuente.naturalWidth || fuente.width, alto = fuente.naturalHeight || fuente.height;
+  const f = ancho < 1800 ? Math.min(3, 2000/ancho) : 1;
+  const c = document.createElement('canvas'); c.width = Math.round(ancho*f); c.height = Math.round(alto*f);
+  const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(fuente, 0, 0, c.width, c.height);
   const w = await obtenerWorker();
-  await w.setParameters({tessedit_pageseg_mode: '4'});
-  try{ const {data} = await w.recognize(fuente, {}, {text:true}); return data.text || ''; }
+  await w.setParameters({tessedit_pageseg_mode: '3'});
+  try{
+    const {data} = await w.recognize(c, {}, {text:true, blocks:true});
+    let words = data.words && data.words.length ? data.words : [];
+    if(!words.length && data.blocks) data.blocks.forEach(b=>b.paragraphs.forEach(p=>p.lines.forEach(l=>words.push(...l.words))));
+    return {texto: data.text || '', piezas: words.filter(o => o.text.trim()).map(o => ({t:o.text, x0:o.bbox.x0, x1:o.bbox.x1, y0:o.bbox.y0, y1:o.bbox.y1}))};
+  }
   finally{ await w.setParameters({tessedit_pageseg_mode: '11'}); }
+}
+
+// Une la lectura por posición (la más fiable) con la búsqueda en el texto
+function analizarNomina({texto, piezas}){
+  const r = parsearNomina(texto);
+  const p = importesPorPosicion(piezas || []);
+  const cuadraTexto = r.bruto != null && r.ded != null && r.neto != null && Math.abs(r.bruto - r.ded - r.neto) <= 0.05;
+  if(!cuadraTexto && p.bruto != null){ r.bruto = p.bruto; r.ded = p.ded ?? r.ded; r.neto = p.neto ?? r.neto; }
+  if(r.neto == null && r.bruto != null && r.ded != null) r.neto = Math.round((r.bruto - r.ded)*100)/100;
+  if(r.ded == null && r.bruto != null && r.neto != null) r.ded = Math.round((r.bruto - r.neto)*100)/100;
+  if(r.bruto != null && r.extra >= r.bruto) r.extra = 0;
+  return r;
 }
 
 async function leerNomina(file){
   $('salRevisar').hidden = true; $('salProgBox').hidden = false; $('salProg').style.width = '30%';
   $('salEstado').textContent = 'Leyendo la nómina…';
   try{
-    let texto;
-    if(file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) texto = await textoDePDF(file);
-    else { const img = new Image(); img.src = URL.createObjectURL(file); await img.decode(); texto = await textoDeImagen(img); }
+    let leido;
+    if(file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) leido = await textoDePDF(file);
+    else { const img = new Image(); img.src = URL.createObjectURL(file); await img.decode(); leido = await textoDeImagen(img); }
     $('salProg').style.width = '100%';
-    const r = parsearNomina(texto);
+    const r = analizarNomina(leido);
     const [a, m] = r.mes.split('-').map(Number);
     $('nMes').value = r.mes;
     $('nHoras').value = Math.round(horasMes(a, m-1)*100)/100 || r.horas || '';
