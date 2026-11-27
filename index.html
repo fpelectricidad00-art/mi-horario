@@ -48,6 +48,10 @@
   .tabla th:first-child,.tabla td:first-child{text-align:left;text-transform:capitalize}
   .tabla th{color:var(--muted);font-weight:600;font-size:.75rem}
   .tabla .real{color:#16a34a;font-weight:700}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 4px}
+  .chips button{border:1px solid var(--line);background:var(--bg);color:var(--text);border-radius:99px;padding:6px 11px;font:inherit;font-size:.85rem;font-variant-numeric:tabular-nums;cursor:pointer}
+  .chips button.usado{border-color:var(--accent);color:var(--accent);font-weight:700}
+  input.campo-activo{outline:2px solid var(--accent);outline-offset:1px}
   select{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text);font:inherit}
   header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
   header h1{font-size:1.4rem;margin:0}
@@ -254,6 +258,10 @@
       <div class="fila">
         <div><label for="nDed">Total deducciones €</label><input type="number" step="0.01" min="0" id="nDed"></div>
         <div><label for="nNeto">Líquido a percibir €</label><input type="number" step="0.01" min="0" id="nNeto"></div>
+      </div>
+      <div id="nChipsBox" hidden>
+        <p class="pista">¿Algún importe está mal? Toca la casilla (se marca en azul) y después el importe correcto:</p>
+        <div class="chips" id="nChips"></div>
       </div>
       <p class="pista" id="nCalc"></p>
       <p class="aviso" id="nAviso"></p>
@@ -1111,9 +1119,9 @@ function importeTras(T, etiquetas){
 // Busca los importes con los nombres estándar de una nómina española
 function parsearNomina(texto){
   const T = normTxt(texto);
-  let bruto = importeTras(T, ['TOTAL DEVENGADO','TOTAL DEVENGOS','DEVENGADO TOTAL','TOTAL BRUTO']);
-  let ded   = importeTras(T, ['TOTAL A DEDUCIR','TOTAL DEDUCCIONES','TOTAL DEDUCIDO']);
-  let neto  = importeTras(T, ['LIQUIDO TOTAL A PERCIBIR','LIQUIDO A PERCIBIR','TOTAL A PERCIBIR','LIQUIDO TOTAL','LIQUIDO']);
+  let bruto = importeTras(T, ['TOTAL DEVENGADO','TOTAL DEVENGOS','DEVENGADO TOTAL','TOTAL BRUTO','TOTAL PERCEPCIONES','SUMA HABERES','TOTAL HABERES']);
+  let ded   = importeTras(T, ['TOTAL A DEDUCIR','TOTAL DEDUCCIONES','TOTAL DEDUCIDO','TOTAL DESCUENTOS','TOTAL RETENCIONES','SUMA DESCUENTOS']);
+  let neto  = importeTras(T, ['LIQUIDO TOTAL A PERCIBIR','LIQUIDO A PERCIBIR','LIQUIDO PERCIBIDO','NETO A PAGAR','NETO A PERCIBIR','TOTAL A PERCIBIR','TOTAL A PAGAR','LIQUIDO TOTAL','A COBRAR','LIQUIDO']);
   const directos = [bruto, ded, neto].filter(v => v != null).length;
   if(neto == null && bruto != null && ded != null) neto = bruto - ded;
   if(ded == null && bruto != null && neto != null) ded = bruto - neto;
@@ -1171,13 +1179,22 @@ function importesDe(piezas){
   return out;
 }
 // Importes más cercanos a una etiqueta: a su derecha en la misma línea o justo debajo (tablas de totales)
-function candidatos(piezas, imps, claves, refuerzo){
-  const etiq = piezas.filter(p => claves.some(k => normTxt(p.t).includes(k)));
+// Nombres habituales de cada total en las nóminas españolas (se amplían con lo que la app aprende de tus correcciones)
+const CLAVES = {
+  bruto: ['DEVENGADO','DEVENGOS','DEVENGO','BRUTO','PERCEPCIONES','HABERES','RETRIBUCION TOTAL','TOTAL RETRIBUCIONES'],
+  ded:   ['DEDUCIR','DEDUCCIONES','DEDUCIDO','DESCUENTOS','RETENCIONES','DESCONTAR'],
+  neto:  ['LIQUIDO','PERCIBIR','PERCIBIDO','NETO','A PAGAR','A COBRAR','ABONAR','TRANSFERIDO']
+};
+function candidatos(piezas, imps, claves, refuerzo, aprendidas = []){
+  const todas = [...(aprendidas || []), ...claves];
+  const etiq = piezas.filter(p => { const t = normTxt(p.t); return todas.some(k => t.includes(k)); });
   const res = [];
   etiq.forEach(L => {
     const h = Math.max(4, L.y1 - L.y0), cy = (L.y0 + L.y1)/2, cx = (L.x0 + L.x1)/2;
     const linea = piezas.filter(p => Math.abs((p.y0 + p.y1)/2 - cy) < 0.7*h).map(p => normTxt(p.t)).join(' ');
-    const bonus = refuerzo.some(k => linea.includes(k)) ? 0 : 3;   // «TOTAL …» pesa más que una cabecera suelta
+    const tL = normTxt(L.t);
+    // Lo aprendido de tus nóminas manda; «TOTAL …» pesa más que una cabecera suelta
+    const bonus = (aprendidas || []).some(k => tL.includes(k)) ? -1 : refuerzo.some(k => linea.includes(k)) ? 0 : 3;
     imps.forEach(a => {
       const acy = (a.y0 + a.y1)/2, acx = (a.x0 + a.x1)/2;
       let d = null;
@@ -1193,9 +1210,10 @@ function candidatos(piezas, imps, claves, refuerzo){
 function importesPorPosicion(piezas){
   const imps = importesDe(piezas);
   if(imps.length < 2) return {};
-  const cB = candidatos(piezas, imps, ['DEVENGADO','DEVENGOS','DEVENGO','BRUTO'], ['TOTAL']);
-  const cD = candidatos(piezas, imps, ['DEDUCIR','DEDUCCIONES','DEDUCIDO','DESCUENTOS'], ['TOTAL']);
-  const cN = candidatos(piezas, imps, ['LIQUIDO','PERCIBIR','PERCIBIDO','NETO'], ['LIQUIDO','PERCIBIR','PERCIBIDO']);
+  const ap = datos.aprendido || {};
+  const cB = candidatos(piezas, imps, CLAVES.bruto, ['TOTAL','SUMA'], ap.bruto);
+  const cD = candidatos(piezas, imps, CLAVES.ded, ['TOTAL','SUMA'], ap.ded);
+  const cN = candidatos(piezas, imps, CLAVES.neto, ['LIQUIDO','PERCIBIR','PERCIBIDO','PAGAR','COBRAR','ABONAR'], ap.neto);
   const cuadra = (b,d,n) => b > 0 && n > 0 && d >= 0 && d < b && Math.abs(b - d - n) <= 0.05;
   let mejor = null;
   cB.forEach((b,i) => cD.forEach((d,j) => cN.forEach((n,k) => {
@@ -1217,7 +1235,9 @@ function importesPorPosicion(piezas){
       if(cy(n) > cy(b) + 1 && cy(n) >= cy(d) - 1) s += 1;
       if(cy(d) > cy(b) + 1) s += 1;
       s -= (b.dudoso?1:0) + (d.dudoso?1:0) + (n.dudoso?1:0);
-      if(s >= 2 && (!mejor || s > mejor.s || (s === mejor.s && b.v > mejor.bruto))) mejor = {bruto:b.v, ded:d.v, neto:n.v, s};
+      // a igualdad, el líquido más abajo en la hoja (suele ir al final)
+      if(s >= 2 && (!mejor || s > mejor.s || (s === mejor.s && (cy(n) > mejor.ny + 1 || (Math.abs(cy(n) - mejor.ny) <= 1 && b.v > mejor.bruto)))))
+        mejor = {bruto:b.v, ded:d.v, neto:n.v, s, ny:cy(n)};
     });
   }));
   if(mejor) return mejor;
@@ -1268,6 +1288,54 @@ async function textoDeImagen(fuente){
   finally{ await w.setParameters({tessedit_pageseg_mode: '11'}); }
 }
 
+/* Aprender de tus nóminas: al guardar, recuerda cómo se llama cada total en tu nómina */
+let ultimaNomina = null;
+const PALABRAS_VACIAS = new Set(['TOTAL','IMPORTE','IMPORTES','CONCEPTO','CONCEPTOS','EUROS','PARA','POR']);
+function etiquetaDe(piezas, v){
+  const conLetras = piezas.filter(p => !/\d/.test(p.t) && /[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}/.test(p.t));
+  let mejor = null;
+  importesDe(piezas).filter(a => !a.dudoso && Math.abs(a.v - v) < 0.01).forEach(a => {
+    const h = Math.max(4, a.y1 - a.y0), cy = (a.y0 + a.y1)/2, cx = (a.x0 + a.x1)/2;
+    conLetras.forEach(p => {
+      const pcy = (p.y0 + p.y1)/2, pcx = (p.x0 + p.x1)/2;
+      let d = null;
+      if(Math.abs(pcy - cy) < 0.7*h && p.x1 <= a.x0 + 2) d = (a.x0 - p.x1)/h/4;                       // a la izquierda
+      else if(pcy < cy && cy - pcy < 5*h && Math.abs(pcx - cx) < Math.max(p.x1 - p.x0, a.x1 - a.x0, 3*h)) d = 1 + (cy - pcy)/h;  // encima
+      if(d == null) return;
+      const pal = normTxt(p.t).replace(/[^A-Z ]/g, ' ').split(/\s+/).filter(w => w.length >= 4 && !PALABRAS_VACIAS.has(w));
+      if(pal.length && (!mejor || d < mejor.d)) mejor = {d, clave: pal.join(' ')};
+    });
+  });
+  return mejor && mejor.clave.length <= 40 ? mejor.clave : null;
+}
+function aprenderNomina(n){
+  if(!ultimaNomina || !ultimaNomina.piezas) return;
+  const ap = datos.aprendido = datos.aprendido || {bruto:[], ded:[], neto:[]};
+  [['bruto', n.bruto], ['ded', n.ded], ['neto', n.neto]].forEach(([c, v]) => {
+    if(v == null) return;
+    const k = etiquetaDe(ultimaNomina.piezas, v);
+    if(k) ap[c] = [k, ...(ap[c] || []).filter(x => x !== k)].slice(0, 8);
+  });
+}
+
+// Botones con todos los importes de la nómina: tocas una casilla y luego el importe correcto
+let campoNomina = 'nBruto';
+function pintarChipsNomina(){
+  const vals = ultimaNomina && ultimaNomina.piezas ? [...new Set(importesDe(ultimaNomina.piezas).filter(a => !a.dudoso && a.v > 0).map(a => a.v))].sort((a,b) => b - a).slice(0, 40) : [];
+  const actuales = ['nBruto','nExtra','nDed','nNeto'].map(id => parseFloat($(id).value));
+  $('nChipsBox').hidden = !vals.length;
+  $('nChips').innerHTML = '';
+  vals.forEach(v => {
+    const b = document.createElement('button'); b.type = 'button';
+    b.textContent = v.toLocaleString('es-ES', {minimumFractionDigits:2, maximumFractionDigits:2});
+    if(actuales.some(x => Math.abs(x - v) < 0.005)) b.className = 'usado';
+    b.onclick = () => { $(campoNomina).value = v; calcNomina(); pintarChipsNomina(); };
+    $('nChips').appendChild(b);
+  });
+  ['nBruto','nExtra','nDed','nNeto'].forEach(id => $(id).classList.toggle('campo-activo', id === campoNomina));
+}
+['nBruto','nExtra','nDed','nNeto'].forEach(id => $(id).addEventListener('focus', () => { campoNomina = id; pintarChipsNomina(); }));
+
 // Une la lectura por posición (la más fiable) con la búsqueda en el texto
 function analizarNomina({texto, piezas}){
   const r = parsearNomina(texto);
@@ -1292,6 +1360,7 @@ async function leerNomina(file){
     if(file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) leido = await textoDePDF(file);
     else { const img = new Image(); img.src = URL.createObjectURL(file); await img.decode(); leido = await textoDeImagen(img); }
     $('salProg').style.width = '100%';
+    ultimaNomina = leido;
     const r = analizarNomina(leido);
     const [a, m] = r.mes.split('-').map(Number);
     $('nMes').value = r.mes;
@@ -1302,7 +1371,8 @@ async function leerNomina(file){
     $('salEstado').textContent = faltan.length
       ? `He leído la nómina, pero no he encontrado: ${faltan.join(', ')}. Escríbelo abajo mirando tu nómina.`
       : 'He leído la nómina. Comprueba que los importes coinciden.';
-    $('salRevisar').hidden = false; calcNomina();
+    campoNomina = r.bruto == null ? 'nBruto' : r.ded == null ? 'nDed' : r.neto == null ? 'nNeto' : 'nBruto';
+    $('salRevisar').hidden = false; calcNomina(); pintarChipsNomina();
   }catch(e){
     console.error(e);
     $('salEstado').textContent = 'No he podido leer ese archivo. Prueba con el PDF de la nómina o con una foto bien enfocada.';
@@ -1338,8 +1408,9 @@ function guardarNomina(){
   datos.nominas = (datos.nominas || []).filter(x => x.mes !== n.mes).concat(n).sort((a,b) => a.mes.localeCompare(b.mes));
   const u = datos.nominas[datos.nominas.length-1];
   datos.salario = {precioHora: Math.round((u.bruto - u.extra)/u.horas*10000)/10000, retencion: u.ded != null ? u.ded/u.bruto : 0};
+  aprenderNomina(n);   // la próxima nómina con este formato se leerá sola
   guardar(); $('salRevisar').hidden = true;
-  $('salEstado').textContent = `✅ Nómina de ${nombreMes(n.mes)} guardada.`;
+  $('salEstado').textContent = `✅ Nómina de ${nombreMes(n.mes)} guardada. He aprendido dónde van sus totales para leer mejor las próximas.`;
   pintarSalario(); todo();
 }
 const nombreMes = k => { const [a,m] = k.split('-').map(Number); return `${MESES[m-1]} ${a}`; };
