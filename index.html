@@ -34,6 +34,10 @@
   .ocr-c{min-height:46px;border-radius:8px;background:var(--bg);padding:3px;font-size:.75rem;font-weight:700;cursor:pointer;display:flex;flex-direction:column;gap:3px}
   .ocr-c span{border-radius:5px;color:#fff;text-align:center;font-size:.68rem;padding:2px 0}
   .ocr-h{text-align:center;font-size:.7rem;color:var(--muted);font-weight:600}
+  .cod-nuevo{display:grid;grid-template-columns:auto 1fr 1fr;gap:6px;align-items:center;margin:6px 0;padding:8px;border-radius:10px;background:var(--bg)}
+  .cod-nuevo b{font-size:1rem}
+  .cod-nuevo select{grid-column:1/3}
+  .cod-nuevo input,.cod-nuevo select{padding:6px 8px}
   [hidden]{display:none!important}
   .gen-fila{display:grid;grid-template-columns:1fr 1fr auto;gap:6px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
   .gen-fila .horas2{grid-column:1/3;display:flex;gap:6px}
@@ -296,6 +300,7 @@
       </div>
       <p class="pista">Comprueba que coincide con la captura. Toca un día para cambiar su turno si se ha leído mal.</p>
       <div class="ocr-grid" id="ocrDias"></div>
+      <div id="ocrNuevos" hidden></div>
       <p class="aviso" id="ocrAviso"></p>
     </div>
     <div id="genRevisar" hidden>
@@ -688,6 +693,7 @@ async function leerCaptura(file){
   $('modalOcr').classList.add('abierto');
   try{
     const [w, canvas] = await Promise.all([obtenerWorker(), prepararImagen(file)]);
+    ocr.worker = w; ocr.canvas = canvas;
     const {data} = await w.recognize(canvas, {}, {text:true, blocks:true});
     let words = data.words && data.words.length ? data.words : [];
     if(!words.length && data.blocks) data.blocks.forEach(b=>b.paragraphs.forEach(p=>p.lines.forEach(l=>words.push(...l.words))));
@@ -712,7 +718,7 @@ async function leerCaptura(file){
       ocr.modo = 'ecinexo';
       await segundaPasada(w, canvas);
       interpretar();
-      $('ocrEstado').textContent = m ? `He leído la captura de ECINEXO de ${MESES[mes]} ${anio}.`
+      $('ocrEstado').textContent = m ? `He leído el calendario de ${MESES[mes]} ${anio}.`
                                      : 'No he podido leer el mes: elígelo abajo.';
       $('ocrRevisar').hidden = false;
     } else {
@@ -751,20 +757,77 @@ function interpretar(){
   const ax = med(pts.map(p=>p.x - bx*p.c)), ay = med(pts.map(p=>p.y - by*p.r));
   const fracs = [];
 
+  // Reúne todo lo escrito dentro de cada día (debajo de su número)
+  const celdas = {};
   ocr.palabras.forEach(p=>{
     const col = Math.round((p.x - ax)/bx), f = (p.y - ay)/by, row = Math.floor(f + 0.3);
-    if(Math.abs((p.x - ax)/bx - col) > 0.4 || col < 0 || col > 6 || row < 0 || row > 5) return;
-    const resto = f - row; if(resto < 0.05 || resto > 0.85) return;   // debajo del número del día
+    if(Math.abs((p.x - ax)/bx - col) > 0.45 || col < 0 || col > 6 || row < 0 || row > 5) return;
+    const resto = f - row; if(resto < 0.05 || resto > 0.92) return;
     const dia = row*7 + col - offset + 1; if(dia < 1 || dia > nDias) return;
-    const cod = aCodigo(p.t);
-    if(cod){ ocr.dias[dia] = cod; fracs.push(resto); }
-    else if(/^[A-Z]{2,4}$/.test(p.t) && !ocr.desconocidos.includes(p.t)) ocr.desconocidos.push(p.t);
+    if(resto < 0.25 && p.t.replace(/[^\d]/g,'') === String(dia)) return;   // el propio número del día
+    (celdas[dia] = celdas[dia] || []).push({...p, resto});
+  });
+  // Cada día: código conocido → horas → libre/vacaciones → código nuevo
+  Object.entries(celdas).forEach(([dia, ps]) => {
+    ps.sort((a,b) => a.y - b.y || a.x - b.x);
+    const conCod = ps.find(p => aCodigo(p.t));
+    if(conCod){ ocr.dias[dia] = aCodigo(conCod.t); fracs.push(conCod.resto); return; }
+    const t = parseTurno(ps.map(p => p.t).join(' '));
+    if(t){ ocr.dias[dia] = t.clase === 'tipo' ? t.tipo : (tipoConHoras(t) || t); fracs.push(med(ps.map(p => p.resto))); return; }
+    const nuevo = ps.map(p => p.t.replace(/[^A-Za-zÑñ]/g,'')).find(w => /^[A-ZÑ]{2,4}$/.test(w));
+    if(nuevo){ ocr.dias[dia] = {clase:'codigo', codigo:nuevo}; if(!ocr.desconocidos.includes(nuevo)) ocr.desconocidos.push(nuevo); }
   });
   ocr.geo = {ax, bx, ay, by, offset, nDias, chipF: med(fracs) || 0.4};
   const n = Object.keys(ocr.dias).length;
-  $('ocrAviso').textContent = (n ? '' : 'No he encontrado ningún turno. ') +
-    (ocr.desconocidos.length ? `Códigos que no conozco: ${ocr.desconocidos.join(', ')}. Añádelos en «Tipos de turno» y vuelve a subir la captura.` : '');
+  $('ocrAviso').textContent = n ? '' : 'No he encontrado ningún turno. Toca los días para ponerlos a mano.';
   pintarOcr();
+}
+
+// Si ya tienes un tipo de turno con esa entrada y salida (p. ej. 15:45–22:00 = BZR), usa ese
+function tipoConHoras(t){
+  if(!t || t.clase !== 'turno') return null;
+  const mismos = datos.tipos.filter(x => x.ini === t.ini && x.fin === t.fin);
+  const exacto = mismos.find(x => (x.descanso || 0) === (t.descanso || 0));
+  return (exacto || mismos[0] || {}).id || null;
+}
+
+// Texto y color de lo leído en un día (código, horas, libre…)
+function etiquetaDia(v){
+  if(!v) return null;
+  if(typeof v === 'string'){ const t = tipo(v); return t ? {txt:t.nombre, color:t.color} : {txt:v, color:'#64748b'}; }
+  if(v.clase === 'turno'){ const c = h => h.endsWith(':00') ? String(+h.slice(0,2)) : h.replace(/^0/,''); return {txt:`${c(v.ini)}–${c(v.fin)}`, color:'#0ea5e9'}; }
+  if(v.clase === 'libre') return {txt:'Libre', color:'#16a34a'};
+  if(v.clase === 'vac') return {txt:'Vac.', color:'#f59e0b'};
+  if(v.clase === 'codigo') return {txt:v.codigo + '?', color:'#94a3b8'};
+  return null;
+}
+
+// Códigos que la app no conoce: le dices su horario una vez y los recuerda siempre
+function pintarCodigosNuevos(){
+  const box = $('ocrNuevos'); box.innerHTML = '';
+  const pend = ocr.desconocidos.filter(c => !datos.tipos.some(t => t.id.toUpperCase() === c));
+  box.hidden = !pend.length;
+  if(!pend.length) return;
+  box.insertAdjacentHTML('beforeend', `<p class="pista"><b>Códigos nuevos.</b> Dime qué horario es cada uno y lo recordaré para siempre:</p>`);
+  pend.forEach(c => {
+    const f = document.createElement('div'); f.className = 'cod-nuevo';
+    f.innerHTML = `<b>${esc(c)}</b><input type="time" aria-label="Entrada de ${esc(c)}"><input type="time" aria-label="Salida de ${esc(c)}">
+      <select aria-label="Tipo de ${esc(c)}"><option value="turno">Turno</option><option value="libre">Libre</option><option value="vac">Vacaciones</option></select>
+      <button class="btn primary">Guardar</button>`;
+    const [, ini, fin, sel, btn] = f.children;
+    sel.onchange = () => { ini.disabled = fin.disabled = sel.value !== 'turno'; };
+    btn.onclick = () => {
+      if(sel.value === 'turno' && (!ini.value || !fin.value)){ ini.focus(); return; }
+      const turno = sel.value === 'turno';
+      datos.tipos.push({id:c, nombre:c, desc: turno ? `${ini.value}–${fin.value}` : (sel.value === 'libre' ? 'Libre' : 'Vacaciones'),
+        ini: turno ? ini.value : '', fin: turno ? fin.value : '', descanso:0,
+        color: turno ? PALETA[datos.tipos.length % PALETA.length] : (sel.value === 'libre' ? '#16a34a' : '#f59e0b'), emoji: turno ? '💼' : '🎉'});
+      guardar(); interpretar();
+      // Repasa los días vacíos buscando el código recién aprendido
+      if(ocr.worker && ocr.canvas) ocr.cola = (ocr.cola || Promise.resolve()).then(() => segundaPasada(ocr.worker, ocr.canvas)).then(() => { interpretar(); $('ocrEstado').textContent = `He aprendido ${c} y he vuelto a mirar los días vacíos.`; }).catch(() => {});
+    };
+    box.appendChild(f);
+  });
 }
 
 // Vuelve a leer, una a una, las etiquetas de los días que se han quedado sin turno
@@ -789,7 +852,9 @@ async function segundaPasada(w, canvas){
         rx.drawImage(canvas, left, top, width, height, m, m, width*z, height*z);
         const {data} = await w.recognize(rc, {}, {text:true});
         const t = (data.text || '').trim().split(/\s+/)[0];
+        const linea = (data.text || '').trim().replace(/\s+/g, ' ');
         if(t && data.confidence > 30 && aCodigo(t)) ocr.palabras.push({t, x:cx, y:cy});
+        else if(linea && data.confidence > 50 && parseTurno(linea)) ocr.palabras.push({t:linea, x:cx, y:cy});
       }
       $('ocrProg').style.width = (90 + 10*(k+1)/faltan.length).toFixed(0) + '%';
     }
@@ -807,14 +872,17 @@ function pintarOcr(){
   for(let i=0;i<offset;i++) g.appendChild(document.createElement('div'));
   const orden = [null, ...datos.tipos.map(t=>t.id)];
   for(let d=1; d<=nDias; d++){
-    const t = ocr.dias[d] ? tipo(ocr.dias[d]) : null;
+    const e = etiquetaDia(ocr.dias[d]);
     const c = document.createElement('div'); c.className = 'ocr-c';
-    c.innerHTML = `${d}${t ? `<span style="background:${t.color}">${esc(t.nombre)}</span>` : ''}`;
-    c.onclick = ()=>{ const sig = orden[(orden.indexOf(ocr.dias[d] || null) + 1) % orden.length];
+    c.innerHTML = `${d}${e ? `<span style="background:${e.color}">${esc(e.txt)}</span>` : ''}`;
+    c.onclick = ()=>{ const v = typeof ocr.dias[d] === 'string' ? ocr.dias[d] : null;
+      const sig = orden[(orden.indexOf(v) + 1) % orden.length];
       if(sig) ocr.dias[d] = sig; else delete ocr.dias[d]; pintarOcr(); };
     g.appendChild(c);
   }
-  $('ocrAplicar').textContent = `Aplicar ${Object.keys(ocr.dias).length} días al calendario`;
+  const listos = Object.values(ocr.dias).filter(v => !(v && v.clase === 'codigo')).length;
+  $('ocrAplicar').textContent = `Aplicar ${listos} días al calendario`;
+  pintarCodigosNuevos();
 }
 
 $('btnSubir').onclick = ()=>$('fileCaptura').click();
@@ -825,8 +893,12 @@ $('ocrCancelar').onclick = ()=>cerrar('modalOcr');
 $('ocrAplicar').onclick = ()=>{
   if(ocr.modo === 'gen') return aplicarGenerico();
   const mes = Number($('ocrMes').value), anio = Number($('ocrAnio').value);
-  const n = Object.keys(ocr.dias).length; if(!n) return;
-  Object.entries(ocr.dias).forEach(([d,c])=>{ datos.dias[`${anio}-${pad(mes+1)}-${pad(d)}`] = {tipo:c}; });
+  let n = 0;
+  Object.entries(ocr.dias).forEach(([d,v])=>{
+    if(!v || v.clase === 'codigo') return;   // códigos nuevos sin horario: no se añaden
+    datos.dias[`${anio}-${pad(mes+1)}-${pad(d)}`] = {tipo: typeof v === 'string' ? v : tipoPara(v)}; n++;
+  });
+  if(!n) return;
   guardar(); cerrar('modalOcr');
   vista = new Date(anio, mes, 1); todo();
   $('pista').textContent = `✅ He añadido ${n} días de ${MESES[mes]} ${anio} a tu calendario.`;
@@ -897,17 +969,21 @@ function buscarNombre(pal, nombre){
 
 // Convierte el texto de una casilla en un turno
 function parseTurno(s){
-  const T = normTxt(s || '').replace(/\s+/g,' ').trim();
+  let T = normTxt(s || '').replace(/\s+/g,' ').trim();
   if(!T) return null;
+  // «DESCANSO 15 MIN», «PAUSA 30'»: minutos de descanso dentro del turno (no es un día libre)
+  let pausa = 0;
+  T = T.replace(/\b(DESCANSO|PAUSA|BREAK)\s*(?:DE\s*)?(\d{1,3})\s*(?:MIN\w*|M\b|')?/g, (_, a, n) => { pausa = +n; return ' '; });
   const pals = T.split(' ').map(w => w.replace(/[^A-Z0-9]/g,'')).filter(Boolean);
-  if(pals.some(w => /^(LIBRE|LIBRANZA|DESCANSO|LIB|OFF|FIESTA|DL|FR|L)$/.test(w))) return {clase:'libre'};
-  if(pals.some(w => /^(VACACIONES|VACAC|VAC)$/.test(w))) return {clase:'vac'};
+  // Primero las horas: si hay entrada y salida, es un turno
   const hs = [...T.matchAll(/(\d{1,2})(?:[:.,H](\d{2}))?/g)].map(m => [+m[1], +(m[2] || 0)]).filter(([h,m]) => h <= 24 && m < 60);
   if(hs.length >= 2){
     const t = hs.slice(0, hs.length - hs.length % 2).slice(0, 4).map(([h,m]) => `${pad(h % 24)}:${pad(m)}`);
-    let descanso = 0; for(let k=1; k+1<t.length; k+=2) descanso += duracion(t[k], t[k+1]);
+    let descanso = pausa; for(let k=1; k+1<t.length; k+=2) descanso += duracion(t[k], t[k+1]);
     return {clase:'turno', ini:t[0], fin:t[t.length-1], descanso, tramos:t};
   }
+  if(pals.some(w => /^(LIBRE|LIBRANZA|DESCANSO|LIB|OFF|FIESTA|FESTIVO|DL|FR|L)$/.test(w))) return {clase:'libre'};
+  if(pals.some(w => /^(VACACIONES|VACAC|VAC)$/.test(w))) return {clase:'vac'};
   const cod = pals.map(w => datos.tipos.find(x => x.id.toUpperCase() === w)).find(Boolean);
   if(cod) return {clase:'tipo', tipo:cod.id};
   return null;
@@ -1062,8 +1138,8 @@ function tipoPara(t){
     crearTipo({id:'LIB', nombre:'Libre', desc:'Libre', ini:'', fin:'', descanso:0, color:'#16a34a', emoji:'🎉'})).id;
   if(t.clase === 'vac') return (datos.tipos.find(x => !x.ini && /vacacion/i.test(x.desc || x.nombre)) ||
     crearTipo({id:'VAC', nombre:'Vacaciones', desc:'Vacaciones', ini:'', fin:'', descanso:0, color:'#f59e0b', emoji:'🏖️'})).id;
-  const ex = datos.tipos.find(x => x.ini === t.ini && x.fin === t.fin && (x.descanso || 0) === (t.descanso || 0));
-  if(ex) return ex.id;
+  const ex = tipoConHoras(t);
+  if(ex) return ex;
   const corto = h => h.endsWith(':00') ? String(+h.slice(0,2)) : h.replace(/^0/, '');
   const tr = t.tramos && t.tramos.length === 4 ? t.tramos : null;
   return crearTipo({
