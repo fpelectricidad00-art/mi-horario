@@ -332,6 +332,7 @@ const DEF_TIPOS = [
   {id:'BZR', nombre:'BZR', desc:'15:45–22:00 + descanso 15 min', ini:'15:45', fin:'22:00', descanso:15, color:'#dc4a2a', emoji:'☕'},
   {id:'V',   nombre:'V',   desc:'Vacaciones',                    ini:'',      fin:'',      descanso:0,  color:'#f59e0b', emoji:'🏖️'},
   {id:'SPS', nombre:'SPS', desc:'Libre',                         ini:'',      fin:'',      descanso:0,  color:'#16a34a', emoji:'🎉'},
+  {id:'VQE', nombre:'VQE', desc:'Tarde 15:00–20:00',            ini:'15:00', fin:'20:00', descanso:0,  color:'#0891b2', emoji:'🌤️'},
 ];
 
 /* Horarios pasados desde ECINEXO (código por día). Para añadir un mes nuevo, añade aquí sus días. */
@@ -344,11 +345,14 @@ const HORARIO_ECINEXO = {
   '2026-12': ['VTT','V','V','V','V','SPS',              // 1–6
               'VSH','VTT','VSH','VSH','VSH','VSH','SPS', // 7–13
               'BZR','BZR','BZR','VTT','VTT','VTT','SPS', // 14–20
-              'BZR','VTT','VTT','VTT','SPS','VTT','VTT', // 21–27
-              'SPS','VTT','VTT','VTT'],                  // 28–31
+              'BZR','VTT','VTT','VQE','SPS','VTT','VTT', // 21–27
+              'SPS','VTT','VTT','VQE'],                  // 28–31
 };
 
 let datos = cargar();
+// Turnos nuevos de ECINEXO que se añaden a quien ya tenía la app (diciembre 2026: VQE)
+DEF_TIPOS.filter(t => t.id === 'VQE').forEach(t => { if(!datos.tipos.some(x => x.id === t.id)) datos.tipos.push({...t}); });
+if(!datos.corrVQE){ ['2026-12-24','2026-12-31'].forEach(k => { if(datos.dias[k] && datos.dias[k].tipo === 'VTT' && !datos.dias[k].nota) datos.dias[k] = {tipo:'VQE'}; }); datos.corrVQE = true; }
 // Añade los días de ECINEXO que aún no estén guardados (no pisa cambios hechos a mano)
 Object.entries(HORARIO_ECINEXO).forEach(([mes, codigos]) => {
   codigos.forEach((c, i) => {
@@ -710,6 +714,9 @@ async function leerCaptura(file){
     const anio = anioOk || (m ? (mes < new Date().getMonth()-6 ? hoyA+1 : hoyA) : vista.getFullYear());
     $('ocrMes').value = mes; $('ocrAnio').value = anio;
 
+    // Si la captura enseña el detalle de un día con un turno nuevo («Turno VQE · Horario 15:00h - 20:00h»), lo aprende
+    const aprendido = aprenderDeDetalle(data.text || '');
+
     // ¿Es el calendario de ECINEXO? (sus códigos colocados en la cuadrícula del mes)
     interpretar();
     const esEcinexo = /N\W?[E≡=]\W?XO|ECI\b/i.test(data.text||'') || Object.keys(ocr.dias).length >= 5;
@@ -718,8 +725,8 @@ async function leerCaptura(file){
       ocr.modo = 'ecinexo';
       await segundaPasada(w, canvas);
       interpretar();
-      $('ocrEstado').textContent = m ? `He leído el calendario de ${MESES[mes]} ${anio}.`
-                                     : 'No he podido leer el mes: elígelo abajo.';
+      $('ocrEstado').textContent = (m ? `He leído el calendario de ${MESES[mes]} ${anio}.` : 'No he podido leer el mes: elígelo abajo.') +
+        (aprendido ? ` He aprendido un turno nuevo: ${aprendido.id} (${aprendido.ini}–${aprendido.fin}).` : '');
       $('ocrRevisar').hidden = false;
     } else {
       ocr.modo = 'gen';
@@ -732,6 +739,25 @@ async function leerCaptura(file){
     console.error(e);
     $('ocrEstado').textContent = 'No se ha podido leer la imagen en este navegador. Comprueba la conexión a internet y vuelve a intentarlo.';
   }
+}
+
+// ECINEXO enseña debajo del calendario el turno del día seleccionado: «Turno | VQE  Horario: 15:00h - 20:00h».
+// Si ese código es nuevo, lo guarda con su horario para que se reconozca en todo el calendario.
+function aprenderDeDetalle(texto){
+  const T = normTxt(texto).replace(/\s+/g, ' ');
+  ocr.pistaDetalle = null;
+  // Aunque la hora de salida no se lea bien (a veces la tapa un botón), guarda el código y la entrada como pista
+  const p = T.match(/TURNO\W{0,6}(?:[IL1|]\W{1,4})?([A-Z]{2,4})\b.{0,60}?HORARIO\W{0,4}(\d{1,2})[:.,](\d{2})/);
+  if(p && +p[2] <= 24 && +p[3] <= 59) ocr.pistaDetalle = {id: p[1], ini: `${pad(+p[2])}:${p[3]}`};
+  const m = T.match(/TURNO\W{0,6}(?:[IL1|]\W{1,4})?([A-Z]{2,4})\b.{0,60}?HORARIO\W{0,4}(\d{1,2})[:.,](\d{2})\s*H?\s*[-–A]+\s*(\d{1,2})[:.,](\d{2})/);
+  if(!m) return null;
+  const id = m[1], h1 = +m[2], h2 = +m[4];
+  if(h1 > 24 || h2 > 24 || +m[3] > 59 || +m[5] > 59) return null;
+  if(datos.tipos.some(t => t.id.toUpperCase() === id)) return null;
+  const ini = `${pad(h1)}:${m[3]}`, fin = `${pad(h2)}:${m[5]}`;
+  const t = {id, nombre:id, desc:`${ini}–${fin}`, ini, fin, descanso:0, color: PALETA[datos.tipos.length % PALETA.length], emoji:'💼'};
+  datos.tipos.push(t); guardar();
+  return t;
 }
 
 // Coloca cada código en su día usando la cuadrícula del calendario
@@ -815,6 +841,7 @@ function pintarCodigosNuevos(){
       <select aria-label="Tipo de ${esc(c)}"><option value="turno">Turno</option><option value="libre">Libre</option><option value="vac">Vacaciones</option></select>
       <button class="btn primary">Guardar</button>`;
     const [, ini, fin, sel, btn] = f.children;
+    if(ocr.pistaDetalle && ocr.pistaDetalle.id === c) ini.value = ocr.pistaDetalle.ini;   // entrada leída del detalle de ECINEXO
     sel.onchange = () => { ini.disabled = fin.disabled = sel.value !== 'turno'; };
     btn.onclick = () => {
       if(sel.value === 'turno' && (!ini.value || !fin.value)){ ini.focus(); return; }
