@@ -59,6 +59,7 @@
   select{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text);font:inherit}
   header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
   header h1{font-size:1.4rem;margin:0}
+  header .subir{display:flex;gap:8px;flex-wrap:wrap}
   header .fecha{color:var(--muted);font-size:.95rem;text-transform:capitalize}
   .btn{border:1px solid var(--line);background:var(--card);color:var(--text);padding:8px 14px;border-radius:10px;cursor:pointer;font-size:.9rem}
   .btn:hover{border-color:var(--accent)}
@@ -165,7 +166,10 @@
       <h1>📅 Mi horario de trabajo</h1>
       <div class="fecha" id="fechaHoy"></div>
     </div>
-    <button class="btn primary" id="btnSubir">📷 Subir horario</button>
+    <div class="subir">
+      <button class="btn primary" id="btnSubir">📷 Subir horario</button>
+      <button class="btn" id="btnTexto">📋 Pegar texto</button>
+    </div>
     <input type="file" id="fileCaptura" accept="image/*" hidden>
   </header>
 
@@ -283,6 +287,20 @@
     <p class="pista">Se rellenan solos con tu última nómina. Puedes cambiarlos a mano.</p>
     <div class="tabla-wrap"><table class="tabla" id="salTabla"></table></div>
     <div class="acciones"><button class="btn primary" id="salCerrar">Cerrar</button></div>
+  </div>
+</div>
+
+<!-- Modal pegar horario como texto -->
+<div class="modal" id="modalTexto">
+  <div class="card">
+    <h3>Pegar horario</h3>
+    <p class="pista">Pega aquí el horario tal como te lo han mandado (WhatsApp, correo…). Por ejemplo: «Lunes 9-14, martes libre, miércoles de 16 a 21» o «07/12 9:00-14:00».</p>
+    <label for="txtHorario">Horario</label>
+    <textarea id="txtHorario" rows="8" placeholder="Lunes 7: 9:00 - 14:00&#10;Martes 8: libre&#10;Miércoles 9: de 16 a 21"></textarea>
+    <div class="acciones">
+      <button class="btn" id="txtCancelar">Cancelar</button>
+      <button class="btn primary" id="txtLeer">Leer horario</button>
+    </div>
   </div>
 </div>
 
@@ -691,7 +709,7 @@ function aCodigo(t){
 
 async function leerCaptura(file){
   ocr = {nums:[], palabras:[], dias:{}, desconocidos:[], modo:null};
-  $('ocrImg').src = URL.createObjectURL(file);
+  $('ocrImg').hidden = false; $('ocrImg').src = URL.createObjectURL(file);
   $('ocrRevisar').hidden = true; $('genRevisar').hidden = true; $('ocrAplicar').disabled = true;
   $('ocrProg').style.width = '0%'; $('ocrEstado').textContent = 'Preparando el lector (solo tarda la primera vez)…';
   $('modalOcr').classList.add('abierto');
@@ -913,6 +931,18 @@ function pintarOcr(){
 }
 
 $('btnSubir').onclick = ()=>$('fileCaptura').click();
+// Horario pegado como texto: se lee igual que una lista, sin imagen
+function leerTexto(t){
+  ocr = {nums:[], palabras:[], dias:{}, desconocidos:[], modo:'gen', texto:t};
+  $('ocrImg').hidden = true; $('ocrRevisar').hidden = true; $('ocrProg').style.width = '100%';
+  $('modalOcr').classList.add('abierto');
+  $('genNombre').value = datos.nombre || '';
+  leerGenerico();
+  $('genRevisar').hidden = false; $('ocrAplicar').disabled = false;
+}
+$('btnTexto').onclick = () => { $('modalTexto').classList.add('abierto'); setTimeout(() => $('txtHorario').focus(), 50); };
+$('txtCancelar').onclick = () => cerrar('modalTexto');
+$('txtLeer').onclick = () => { const t = $('txtHorario').value.trim(); if(!t) return; cerrar('modalTexto'); leerTexto(t); };
 $('fileCaptura').onchange = e=>{ const f=e.target.files[0]; e.target.value=''; if(f) leerCaptura(f); };
 MESES.forEach((m,i)=>{ const o=document.createElement('option'); o.value=i; o.textContent=m.charAt(0).toUpperCase()+m.slice(1); $('ocrMes').appendChild(o); });
 $('ocrMes').onchange = interpretar; $('ocrAnio').onchange = interpretar;
@@ -997,6 +1027,7 @@ function buscarNombre(pal, nombre){
 // Convierte el texto de una casilla en un turno
 function parseTurno(s){
   let T = normTxt(s || '').replace(/\s+/g,' ').trim();
+  T = T.replace(/\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/g, ' ').replace(/\b\d{3,}\b/g, ' ');   // fechas y años no son horas
   if(!T) return null;
   // «DESCANSO 15 MIN», «PAUSA 30'»: minutos de descanso dentro del turno (no es un día libre)
   let pausa = 0;
@@ -1016,7 +1047,50 @@ function parseTurno(s){
   return null;
 }
 
+// Lee un horario escrito línea a línea: busca en cada trozo la fecha o el día de la semana y, en el resto, las horas
+const RE_SEM = /\b(LUNES|MARTES|MIERCOLES|JUEVES|VIERNES|SABADO|DOMINGO|LUN|MAR|MIE|JUE|VIE|SAB|DOM)\b\.?/;
+function leerLineas(texto){
+  const out = [];
+  const MESES_RE = MESES.map(m => m.toUpperCase()).join('|') + '|SETIEMBRE';
+  let pendiente = null;   // día leído sin horas: las horas pueden venir en la línea siguiente
+  String(texto || '').split(/\n+/).forEach(linea => {
+    const L = normTxt(linea).replace(/\s+/g, ' ').trim();
+    if(!L) return;
+    const tieneDia = RE_SEM.test(L) || /\b\d{1,2}\/\d{1,2}\b/.test(L) || new RegExp('\\b\\d{1,2}\\s*(?:DE\\s*)?(' + MESES_RE + ')\\b').test(L) || /^DIA\s*\d/.test(L);
+    if(!tieneDia){
+      if(pendiente){ const t = parseTurno(L); if(t){ pendiente.texto = (pendiente.texto + ' ' + L).trim(); pendiente.turno = t; } pendiente = null; }
+      return;
+    }
+    // Varios días en la misma línea: «lunes 9-14, martes libre» → un trozo por día
+    const trozos = L.split(/[,;]\s*(?=(?:EL\s+)?(?:LUNES|MARTES|MIERCOLES|JUEVES|VIERNES|SABADO|DOMINGO|LUN|MAR|MIE|JUE|VIE|SAB|DOM|\d{1,2}\/\d{1,2})\b)/);
+    trozos.forEach(s => {
+      const mk = {}; let resto = ' ' + s + ' ';
+      let m = resto.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+      if(m && +m[1] >= 1 && +m[1] <= 31 && +m[2] >= 1 && +m[2] <= 12){
+        mk.dia = +m[1]; mk.mes = +m[2]; if(m[3]) mk.anio = +m[3] < 100 ? 2000 + +m[3] : +m[3]; resto = resto.replace(m[0], ' ');
+      } else if((m = resto.match(new RegExp('\\b(\\d{1,2})\\s*(?:DE\\s*)?(' + MESES_RE + ')\\b(?:\\s*(?:DE\\s*)?(20\\d\\d))?')))){
+        mk.dia = +m[1]; mk.mes = m[2] === 'SETIEMBRE' ? 9 : MESES.indexOf(m[2].toLowerCase()) + 1; if(m[3]) mk.anio = +m[3];
+        resto = resto.replace(m[0], ' ');
+      }
+      const w = resto.match(RE_SEM);
+      if(w){ mk.sem = diaSemana(w[1].length === 3 ? SEMANA.find(x => x[0] === w[1])[1] : w[1]); resto = resto.replace(w[0], ' '); }
+      // «Lunes 7 9:00-14:00» o «Día 7: …»: el número suelto que no es una hora es el día del mes
+      if(mk.dia == null){
+        const d = resto.match(/^\W*(?:DIA\s*)?(\d{1,2})(?![:.,H]?\d)(?!\s*(?:A|-|–|H)\s*\d)\b/);
+        if(d && (mk.sem != null || /DIA/.test(d[0])) && +d[1] >= 1 && +d[1] <= 31){ mk.dia = +d[1]; resto = resto.replace(d[0], ' '); }
+      }
+      if(mk.dia == null && mk.sem == null) return;
+      resto = resto.replace(/^[\s:.\-–—]+|[\s:.\-–—]+$/g, '');
+      const e = {mk, texto: resto, turno: parseTurno(resto)};
+      out.push(e);
+      pendiente = e.turno ? null : e;
+    });
+  });
+  return out.filter(e => e.turno);   // solo los días con horario (fuera títulos y fechas sueltas)
+}
+
 function leerGenerico(){
+  ocr.porLineas = false;
   const nombre = $('genNombre').value.trim();
   const pal = ocr.palabras, ms = marcadores(pal);
   const nom = buscarNombre(pal, nombre);
@@ -1030,6 +1104,18 @@ function leerGenerico(){
 
   if(grupo.length){
     grupo.sort((a,b) => eje === 'h' ? a.x - b.x : a.y - b.y);
+    // «Lun» y «21/12» de la misma columna (o fila) son un solo día: se unen
+    const unidos = [];
+    grupo.forEach(g => {
+      const u = unidos[unidos.length - 1];
+      const cerca = u && (eje === 'h' ? g.x0 - u.x1 < 1.5*Math.max(g.h, u.h) : Math.abs(g.y - u.y) < 0.7*Math.max(g.h, u.h));
+      if(!cerca){ unidos.push({...g}); return; }
+      if(u.sem == null && g.sem != null) u.sem = g.sem;
+      if(u.dia == null && g.dia != null){ u.dia = g.dia; u.mes = g.mes; u.anio = g.anio; }
+      u.socios = [...(u.socios || []), ...(g.socios || [])];
+      u.x0 = Math.min(u.x0, g.x0); u.x1 = Math.max(u.x1, g.x1); u.x = (u.x0 + u.x1)/2;
+    });
+    grupo = unidos;
     const pos = grupo.map(g => eje === 'h' ? g.x : g.y);
     const lim = pos.map((c,j) => [
       j ? (pos[j-1] + c)/2 : c - ((pos[1] ?? c+100) - c)/2,
@@ -1064,15 +1150,13 @@ function leerGenerico(){
         entradas.push({mk:g, texto, turno: parseTurno(texto)});
       });
     }
-  } else {
-    // Sin cabecera clara: línea a línea («Lunes 9:00-14:00», «07/12 Libre»…)
-    ocr.texto.split('\n').forEach(l => {
-      const ps = l.trim().split(/\s+/).map(t => ({t}));
-      const mk = marcadores(ps)[0]; if(!mk) return;
-      const texto = l.replace(mk.t, '');
-      const turno = parseTurno(texto);
-      if(turno) entradas.push({mk, texto, turno});
-    });
+  }
+  // Lectura línea a línea («Lunes 7 de diciembre: de 9 a 14», «07/12 Libre», «lunes 9-14, martes libre»…).
+  // Se usa si no hay tabla, o si da más días con horario que la tabla.
+  const conTurno = l => l.filter(e => e.turno).length;
+  if(!nom || !conTurno(entradas)){
+    const porLineas = leerLineas(ocr.texto);
+    if(conTurno(porLineas) > conTurno(entradas)){ entradas.length = 0; entradas.push(...porLineas); ocr.porLineas = true; }
   }
 
   // Contexto de fechas: mes/año del texto y lunes de la semana
@@ -1100,8 +1184,10 @@ function leerGenerico(){
   $('genLunes').value = clave(lunes);
 
   const n = entradas.filter(e => e.turno).length;
+  const esTexto = !ocr.palabras.length || ocr.porLineas;
   $('ocrEstado').textContent = !entradas.length
-    ? 'No he encontrado días con horario en la imagen. Puedes añadirlos a mano abajo.'
+    ? `No he encontrado días con horario ${esTexto ? 'en el texto' : 'en la imagen'}. Puedes añadirlos a mano abajo.`
+    : esTexto ? `He leído ${n} días con turno. Revisa las fechas y las horas.`
     : !nombre ? `He leído ${n} días con turno. Si es un horario de equipo, escribe tu nombre arriba para leer solo tu fila.`
     : nom ? `He encontrado a ${nombre} y ${n} días con turno.`
           : `No encuentro «${nombre}» en la imagen, así que lo he leído como un horario solo tuyo: ${n} días con turno.`;
@@ -1159,14 +1245,12 @@ function pintarGen(){
 }
 
 function crearTipo(t){ const ex = datos.tipos.find(x => x.id === t.id); if(ex) return ex; datos.tipos.push(t); return t; }
+// Turno sin código (horarios de otros trabajos, texto pegado…): se guarda con el nombre de sus horas,
+// «Libre» o «Vacaciones», sin usar los códigos de ECINEXO (VTT, SPS…)
 function tipoPara(t){
   if(t.clase === 'tipo') return t.tipo;
-  if(t.clase === 'libre') return (datos.tipos.find(x => !x.ini && /libre/i.test(x.desc || x.nombre)) ||
-    crearTipo({id:'LIB', nombre:'Libre', desc:'Libre', ini:'', fin:'', descanso:0, color:'#16a34a', emoji:'🎉'})).id;
-  if(t.clase === 'vac') return (datos.tipos.find(x => !x.ini && /vacacion/i.test(x.desc || x.nombre)) ||
-    crearTipo({id:'VAC', nombre:'Vacaciones', desc:'Vacaciones', ini:'', fin:'', descanso:0, color:'#f59e0b', emoji:'🏖️'})).id;
-  const ex = tipoConHoras(t);
-  if(ex) return ex;
+  if(t.clase === 'libre') return crearTipo({id:'LIB', nombre:'Libre', desc:'Libre', ini:'', fin:'', descanso:0, color:'#16a34a', emoji:'🎉'}).id;
+  if(t.clase === 'vac') return crearTipo({id:'VAC', nombre:'Vacaciones', desc:'Vacaciones', ini:'', fin:'', descanso:0, color:'#f59e0b', emoji:'🏖️'}).id;
   const corto = h => h.endsWith(':00') ? String(+h.slice(0,2)) : h.replace(/^0/, '');
   const tr = t.tramos && t.tramos.length === 4 ? t.tramos : null;
   return crearTipo({
